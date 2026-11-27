@@ -247,14 +247,18 @@ func linkSafe(root, n, dst string) {
 }
 
 type Config struct {
-	Include []string `json:"include" toml:"include"`
-	Exclude []string `json:"exclude" toml:"exclude"`
-	Shared  []string `json:"shared" toml:"shared"`
+	Include           []string `json:"include" toml:"include"`
+	Exclude           []string `json:"exclude" toml:"exclude"`
+	Shared            []string `json:"shared" toml:"shared"`
+	ReadonlyExternals []string `json:"readonly_externals,omitempty" toml:"readonly_externals"`
 }
 
-const defaultConfig = "include = [\".\"]\nexclude = []\nshared = [\"AGENTS.md\", \"CLAUDE.md\", \".agents/skills\", \".claude/skills\", \".codex/skills\"]\n"
+const defaultConfig = "include = [\".\"]\nexclude = []\nshared = [\"AGENTS.md\", \"CLAUDE.md\", \".agents/skills\", \".claude/skills\", \".codex/skills\"]\nreadonly_externals = []\n"
 
 func (c Config) excluded(n string) bool {
+	if within(n, c.ReadonlyExternals) {
+		return true
+	}
 	for _, d := range c.Exclude {
 		if under(n, d) {
 			return true
@@ -421,15 +425,27 @@ func (p *Project) identity(init bool) {
 	}
 }
 func (p *Project) config() Config {
-	c := Config{[]string{"."}, []string{}, []string{}}
+	c := Config{Include: []string{"."}, Exclude: []string{}, Shared: []string{}}
 	meta := must(toml.DecodeFile(filepath.Join(p.home, "config.toml"), &c))
 	if len(meta.Undecoded()) > 0 || len(c.Include) == 0 {
-		fail("配置支持 include、exclude、shared，include 至少包含一个目录")
+		fail("配置支持 include、exclude、shared、readonly_externals，include 至少包含一个目录")
 	}
 	for _, ss := range [][]string{c.Include, c.Exclude, c.Shared} {
 		for i, n := range ss {
 			ss[i] = rel(n, true)
 		}
+	}
+	for i, n := range c.ReadonlyExternals {
+		n = rel(n, false)
+		if strings.ContainsAny(n, "\r\n") {
+			fail("external 路径不能包含换行符", n)
+		}
+		for _, other := range c.ReadonlyExternals[:i] {
+			if under(n, other) || under(other, n) {
+				fail("只读 external 配置路径重复或嵌套", n, other)
+			}
+		}
+		c.ReadonlyExternals[i] = n
 	}
 	return c
 }

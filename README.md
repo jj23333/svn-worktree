@@ -2,13 +2,39 @@
 
 `svn-wt` 让多个需求在独立的本地 Git Worktree 中开发，共用一个 SVN 主工作副本。每个任务从主工程当前的文件状态开始，可以经历多轮开发、测试和返工。由你决定何时合回本地，以及何时使用原生 SVN 提交。
 
+## 安装与依赖
+
+在 x86-64 Linux 或 WSL2 上运行编译好的 `svn-wt`，需要 Git、SVN 客户端和 GNU Coreutils（提供合并预演用的 `cp`）。SQLite 已静态编入二进制。在 Ubuntu（含 WSL2 中的 Ubuntu）上安装运行依赖：
+
+```sh
+sudo apt update
+sudo apt install git subversion coreutils
+```
+
+如果要让任务共用 `server/csv` 等只读 SVN external，还需要 Linux 5.6 或更高版本、当前用户可读写的 `/dev/fuse`，以及 `fusermount3`。Ubuntu 安装命令为 `sudo apt install fuse3`。
+
+**从源码构建**需要 Go 1.23 或更高版本、Make、C 编译器和静态 libc。Ubuntu 的 `build-essential` 包提供后三项。先用 `go version` 确认工具链版本，如需安装或升级 Go，可参见 [Go 官方安装指南](https://go.dev/doc/install)。
+
+```sh
+# 在本工具的源码根目录执行，生成 ./svn-wt
+sudo apt install build-essential
+make build
+```
+
+要在任意工作副本中调用命令，可在二进制所在目录执行以下命令。软链接只需创建一次，之后在原位置重新构建即可。
+
+```sh
+mkdir -p "$HOME/.local/bin"
+ln -s "$(pwd -P)/svn-wt" "$HOME/.local/bin/svn-wt"
+export PATH="$HOME/.local/bin:$PATH"
+svn-wt --help
+```
+
+若新终端中找不到 `svn-wt`，将上面的 `export PATH` 行加入 `~/.zshrc` 或 `~/.bashrc`。已有 Python 版工作区沿用原来的配置、私有 Git 仓库和 SQLite 数据。
+
 ## 开始使用
 
-在 x86-64 Linux 或 WSL2 上，进入项目根目录运行 `make build`，即可生成静态二进制 `./svn-wt`。构建需要 Go 1.23 或更高版本、C 编译器、静态 libc 和 Make。
-
-运行时需要 Git、SVN 客户端和 GNU Coreutils。SQLite 已编入二进制。已有 Python 版工作区沿用原来的配置、私有 Git 仓库和 SQLite 数据，直接在原工作副本中运行新版命令即可。
-
-把本工具的目录加入 `PATH`，在已有的 SVN 工作副本中执行以下命令。也可以用 `--project /path/to/wc` 指定主工程。
+在已有的 SVN 工作副本中执行以下命令，也可以用 `--project /path/to/wc` 指定主工程。
 
 ```sh
 svn-wt init
@@ -45,11 +71,34 @@ exclude = ["tests/output", "service/*.log"]
 shared = ["AGENTS.md", ".agents/skills", "docs/开发规范"]
 ```
 
-`include` 和 `shared` 接受项目相对目录或文件，取两者的并集。`exclude` 支持路径及通配符，匹配目录时排除其子树。版本管理目录、嵌套工作副本和 SVN externals 位于导入边界之外。指向工作区外部的符号链接会报告具体路径，可按项目需要调整范围。
+`include` 和 `shared` 接受项目相对目录或文件，取两者的并集。`exclude` 支持路径及通配符，匹配目录时排除其子树。版本管理目录、嵌套工作副本和 SVN externals 位于快照边界之外。指定的目录 external 可单独挂载为只读视图。指向工作区外部的普通任务符号链接会报告具体路径，可按项目需要调整范围。
 
 主工程是共享规范的来源。每个工作区使用独立副本，Agent 可以在任务里验证对规范的修改。合回之前，这些修改只在该任务中可见。有活动任务时，工具为每个项目启动一个本地同步进程，大约每两秒检查一次共享路径。主工程里的更新会同步到各任务尚未各自修改的文件。任务内已改动的同名文件会保留，合回时执行冲突检查。同步来的内容不会计入该任务的开发增量。
 
 `svn-wt shared sync` 可立即同步并查看更新和跳过的文件，也可以附加任务名。`shared watch` 提供前台运行方式。后台进程在该项目的活动任务全部归档后退出。重启系统后可通过 `svn-wt init` 或 `resume` 恢复自动同步。
+
+### 多个任务共用主工程的只读 external
+
+在 `svn-wt config` 显示的 TOML 中填写已检出的 **目录 external**，路径相对于主工作副本。支持多个目录，默认列表为空。配置随新任务创建时保存。
+
+```toml
+readonly_externals = ["server/csv"]
+```
+
+每个任务在相同的相对路径获得一个 Linux FUSE 只读挂载，所有任务直接读取主工程的同一份数据。启用此功能需要 Linux 5.6+、可用的 `/dev/fuse` 和 `fusermount3`。普通用户即可使用。通过任务路径写入、新建、改名、删除或更改权限时，内核会拒绝操作。视图显示主工程当前落盘的普通文件和目录（含本地改动及忽略文件），隐藏 `.svn`、`.git`、符号链接和特殊文件。
+
+```sh
+# 在主工程配置好 readonly_externals 后
+svn-wt add A
+svn-wt add B
+svn up
+svn-wt status A --json
+svn-wt status B --json
+```
+
+主工程的 `svn up` 成功结束后，任务再次打开文件或列目录即可看到新增、修改和删除；更新进行中可能看到中间状态。`status` 输出总标记 `externals_ready`，以及每个目录的来源、只读状态、就绪标记和本地修订号（混合修订显示范围）。视图不可用或检测到 SVN 工作副本锁、冲突等异常时，状态查询返回非零退出码，给出对应目录的原因。测试脚本可以用 `svn-wt status A --json && ./run-tests` 串接任务内的测试。
+
+只读目录自动排除在任务的变更、检查点、合回和撤回之外。重启系统、挂载进程退出或源目录被整体替换后，可执行 `svn-wt resume A` 重新连接单个任务，或用 `svn-wt recover` 恢复活动任务。任务归档后仍可读取现有视图，`remove` 会卸载该任务的挂载。遇到占用目标位置的本地文件，工具保留现场并报告路径。
 
 ## 合并、冲突和撤回
 
@@ -93,6 +142,6 @@ svn-wt rollback 2
 make test
 ```
 
-回归测试由 Go 编写，需要 `svnadmin` 和 `svnlook`。测试在临时目录创建真实 SVN 仓库和 Git Worktree，覆盖并行创建、共享规范传播、多次合回、人工修改、SVN 更新、冲突解决、撤回、中断恢复和最终原生 SVN 提交。`tests/testdata` 保存旧版生成的 SQLite 记录和 Git 对象，用于验证历史任务和中断日志的兼容性。
+回归测试由 Go 编写，需要上述构建环境，以及 Ubuntu 的 `subversion` 包随附的 `svnadmin` 和 `svnlook`。缺少 `fusermount3` 或无法读写 `/dev/fuse` 时，只读 external 的挂载测试会跳过。测试在临时目录创建真实 SVN 仓库和 Git Worktree，覆盖并行创建、共享规范传播、多次合回、人工修改、SVN 更新、冲突解决、撤回、中断恢复和最终原生 SVN 提交。`tests/testdata` 保存旧版生成的 SQLite 记录和 Git 对象，用于验证历史任务和中断日志的兼容性。
 
-在具有 systemd 用户服务和 cgroup v2 的 Linux/WSL2 上，执行 `make bench` 对当前 Go 二进制运行大样本基准，临时仓库位于 tmpfs。执行 `make bench-ext4` 可在 ext4 上测试 103 个文件，其中最大的为 4 MiB，要求 `/tmp` 位于 ext4。每轮测试将整个进程组限制到单核的 60%、768 MiB 内存、零交换。运行结束时打印本次结果目录，位于 `benchmarks/runs/`，其中的 CSV 和 JSON 分别记录各指令耗时、CPU、峰值 RSS 和测试环境。迁移前的对比见[历史性能报告](benchmarks/RESULTS.md)。
+性能测试额外使用 `systemd-run --user`，需要可用的 systemd 用户服务和 cgroup v2。`make bench` 在 `/dev/shm` 的 tmpfs 上对当前 Go 二进制运行大样本基准。`make bench-ext4` 还使用 `util-linux` 包中的 `findmnt` 和 `ionice`，要求 `/tmp` 位于 ext4，样本含 103 个文件，其中最大的为 4 MiB。每轮测试将整个进程组限制到单核的 60%、768 MiB 内存、零交换。运行结束时打印本次结果目录，位于 `benchmarks/runs/`，其中的 CSV 和 JSON 分别记录各指令耗时、CPU、峰值 RSS 和测试环境。迁移前的对比见[历史性能报告](benchmarks/RESULTS.md)。

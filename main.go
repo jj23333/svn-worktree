@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"svn-worktree/internal/externalview"
 	"syscall"
 	"time"
 )
@@ -134,6 +135,12 @@ func (p *Project) doctor() M {
 		} else if t.State != "removed" {
 			if e := catch(func() { p.worktree(t) }); e != nil {
 				issues = append(issues, e.Message)
+			} else if views, ok := p.externalStatus(t); !ok {
+				for _, v := range views {
+					if !v.Ready {
+						issues = append(issues, t.Name+" "+v.Path+" "+v.Error)
+					}
+				}
 			}
 		}
 	}
@@ -172,6 +179,24 @@ func (p *Project) recover() M {
 		svn(p.root, "cleanup", "--", ".")
 		p.replay(j.ID, j.Batch)
 		done = append(done, j.ID)
+	}
+	// Recover durable writes before repairing disposable filesystem views.
+	// A missing source on one task must not hold up unrelated tasks.
+	var problems []string
+	for _, t := range p.tasks() {
+		if t.State == "removed" || len(t.Config.ReadonlyExternals) == 0 {
+			continue
+		}
+		if e := catch(func() {
+			if p.ensureViews(t) {
+				done = append(done, t.Name)
+			}
+		}); e != nil {
+			problems = append(problems, t.Name+" "+e.Message+" "+strings.Join(e.Paths, ", "))
+		}
+	}
+	if len(problems) > 0 {
+		return M{"recovered": done, "error": strings.Join(problems, "\n")}
 	}
 	return M{"recovered": done}
 }
@@ -219,7 +244,7 @@ func (p *Project) dispatch(o options) any {
 	case "path":
 		return M{"path": p.worktree(t)}
 	case "status":
-		return p.status(t)
+		return p.statusWithViews(t)
 	case "diff":
 		s := p.live(t, true)
 		return M{"diff": p.diff(overlay(p.tree(t.Anchor), t.BaseOverlay), s.Files), "directories": changed(set(s.Dirs), set(t.BaseDirs)), "property_paths": changed(t.WorkProps, t.BaseProps)}
@@ -231,6 +256,7 @@ func (p *Project) dispatch(o options) any {
 		return p.merge(t, o.dry || o.cmd == "check")
 	case "resume":
 		active(t)
+		p.ensureViews(t)
 		sync := p.syncShared(t)
 		t.State = "active"
 		p.save(t)
@@ -385,6 +411,16 @@ func printResult(o options, r any) {
 	check(enc.Encode(r))
 }
 func runCLI() int {
+	if len(os.Args) == 4 && os.Args[1] == "--internal-external" {
+		ready := os.NewFile(3, "mount-ready")
+		defer ready.Close()
+		src, dst := os.Args[2], os.Args[3]
+		if err := externalview.Serve(src, dst, mountPrefix(src, dst), ready); err != nil {
+			fmt.Fprintln(ready, err)
+			return 1
+		}
+		return 0
+	}
 	if len(os.Args) == 3 && os.Args[1] == "--internal-watch" {
 		project(os.Args[2]).watch()
 		return 0
@@ -412,6 +448,12 @@ func runCLI() int {
 		}()
 		if !watch {
 			printResult(o, result)
+			if o.cmd == "recover" && result.(M)["error"] != nil {
+				return 1
+			}
+			if (o.cmd == "status" || o.cmd == "add") && result.(M)["externals_ready"] == false {
+				return 1
+			}
 			if o.cmd == "doctor" && result.(M)["healthy"] == false {
 				return 1
 			}

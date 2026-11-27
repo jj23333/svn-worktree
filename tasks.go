@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -20,12 +21,13 @@ func copyProperties(pr Properties) Properties {
 }
 func managed(dirs []string, c Config) []string {
 	ds := []string{}
+	protected := args(c.Shared, c.ReadonlyExternals...)
 	for _, n := range dirs {
 		if !c.selected(n) || within(n, c.Shared) {
 			continue
 		}
 		ancestor := false
-		for _, d := range c.Shared {
+		for _, d := range protected {
 			if under(d, n) {
 				ancestor = true
 				break
@@ -49,6 +51,18 @@ func (p *Project) add(name string) M {
 	}
 	c := p.config()
 	es := entries(p.root, "--", ".")
+	for _, n := range c.ReadonlyExternals {
+		if es[n].Item != "external" {
+			fail("配置路径不是 SVN 目录 external", n)
+		}
+		validateSource(p.root, n)
+	}
+	if len(c.ReadonlyExternals) > 0 {
+		_, e := exec.LookPath("fusermount3")
+		check(e)
+		f := must(os.OpenFile("/dev/fuse", os.O_RDWR, 0))
+		check(f.Close())
+	}
 	for n, s := range es {
 		if c.selected(n) && (s.Conflict || s.Props == "conflicted" || s.Item == "conflicted" || s.Item == "obstructed" || s.Item == "incomplete") {
 			fail("主工程有未解决的 SVN 状态", n)
@@ -74,7 +88,8 @@ func (p *Project) add(name string) M {
 	p.snapshot(t, base, ds, pr)
 	p.save(t)
 	p.finishCreate(t)
-	return p.status(t)
+	p.ensureViews(t)
+	return p.statusWithViews(t)
 }
 func (p *Project) finishCreate(t *Task) {
 	wd := p.taskdir(t.Name)
@@ -104,6 +119,9 @@ func (p *Project) finishCreate(t *Task) {
 	p.worktree(t)
 	for _, n := range t.Dirs {
 		check(os.MkdirAll(pathAt(wd, n), 0755))
+	}
+	if len(t.Config.ReadonlyExternals) > 0 {
+		prepareGitExcludes(p, wd, t.Config.ReadonlyExternals)
 	}
 	t.Dirs = nil
 	t.State = "active"
@@ -318,7 +336,11 @@ func (p *Project) remove(t *Task) M {
 	}
 	wd := p.worktree(t)
 	tip := p.tip(t)
-	for _, n := range strings.Split(trimNUL(git(wd, "ls-files", "--others", "-z")), "\x00") {
+	untracked := []string{"ls-files", "--others", "-z", "--"}
+	for _, n := range t.Config.ReadonlyExternals {
+		untracked = append(untracked, ":(top,exclude,literal)"+n)
+	}
+	for _, n := range strings.Split(trimNUL(git(wd, untracked...)), "\x00") {
 		if n != "" && tip[n] == absent {
 			fail("工作区中有未跟踪文件", n)
 		}
@@ -332,6 +354,7 @@ func (p *Project) remove(t *Task) M {
 	if len(git(wd, "status", "--porcelain", "-z", "--untracked-files=all")) > 0 {
 		fail("Git 工作区有待处理改动")
 	}
+	p.checkViewRemoval(t)
 	t.State = "removing"
 	p.save(t)
 	return p.finishRemove(t)
@@ -339,6 +362,7 @@ func (p *Project) remove(t *Task) M {
 func (p *Project) finishRemove(t *Task) M {
 	if wd := p.taskdir(t.Name); exists(wd) {
 		p.worktree(t)
+		p.detachViews(t)
 		p.g("worktree", "remove", "--", wd)
 	}
 	p.g("worktree", "prune")

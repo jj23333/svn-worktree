@@ -255,6 +255,11 @@ func syncDir(path string) { f := must(os.Open(path)); defer f.Close(); check(f.S
 func (p *Project) scan(root string, c Config, boundaries []string, store bool) Snapshot {
 	out := Snapshot{Tree{}, []string{}}
 	excluded := set(boundaries)
+	if len(c.ReadonlyExternals) > 0 && root != p.root {
+		for _, n := range externalBoundaries(root) {
+			excluded[n] = true
+		}
+	}
 	cachePath := filepath.Join(p.home, fmt.Sprintf("stat-%x.json", sha256.Sum256([]byte(root))))
 	cache := map[string]cachedFile{}
 	if b, e := os.ReadFile(cachePath); e == nil {
