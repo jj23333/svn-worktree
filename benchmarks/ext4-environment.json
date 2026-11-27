@@ -1,0 +1,20 @@
+{
+  "system": "Linux-6.18.33.2-microsoft-standard-WSL2-x86_64-with-glibc2.39",
+  "git": "git version 2.43.0",
+  "svn": "1.14.3",
+  "python": "3.12.3",
+  "go_sha256": "edd3af2c291bc88466936fd7d455693b071ca02bea438f98f3241bc6b96cb0be",
+  "cpu_max": "60000 100000",
+  "memory_max": "805306368",
+  "swap_max": "0",
+  "filesystem": "ext4",
+  "memory_peak_bytes": 76750848,
+  "memory_events": [
+    "low 0",
+    "high 0",
+    "max 0",
+    "oom 0",
+    "oom_kill 0",
+    "oom_group_kill 0"
+  ]
+}

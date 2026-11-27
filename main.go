@@ -1,0 +1,443 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+)
+
+func pointRef(t *Task) string {
+	return fmt.Sprintf("refs/svn-wt/checkpoints/%s/%d", t.Name, len(t.Checkpoints))
+}
+
+type options struct {
+	project, cmd, msg, against string
+	names                      []string
+	json, dry, help            bool
+}
+
+var params = map[string]int{"init": 0, "config": 0, "list": 0, "doctor": 0, "recover": 0, "history": 0, "add": 1, "path": 1, "status": 1, "diff": 1, "resume": 1, "archive": 1, "remove": 1, "checkpoint": 1, "check": 1, "merge": 1, "rollback": 1, "resolve": 2, "propset": 4, "propdel": 3}
+
+const usage = `svn-wt [--project PATH] [--json] COMMAND
+
+  init | config | list | history | doctor | recover
+  add TASK | path TASK | status TASK | diff TASK | resume TASK
+  checkpoint TASK -m MESSAGE
+  check TASK | merge TASK [--dry-run] | rollback ID [--dry-run]
+  resolve TASK PATH --against OID
+  shared sync [TASK] | shared watch [TASK]
+  propset TASK PATH KEY VALUE | propdel TASK PATH KEY
+  archive TASK | remove TASK
+`
+
+func parse(argv []string) options {
+	o := options{project: "."}
+	literal := false
+	for i := 0; i < len(argv); i++ {
+		s := argv[i]
+		if !literal {
+			key, value, inline := strings.Cut(s, "=")
+			if strings.HasPrefix(s, "-m") && len(s) > 2 && !strings.HasPrefix(s, "--") {
+				key, value, inline = "-m", s[2:], true
+			}
+			if inline && slices.Contains([]string{"--project", "--against", "-m", "--message"}, key) {
+				switch key {
+				case "--project":
+					o.project = value
+				case "--against":
+					o.against = value
+				default:
+					o.msg = value
+				}
+				continue
+			}
+			switch s {
+			case "--":
+				literal = true
+				continue
+			case "-h", "--help":
+				o.help = true
+				continue
+			case "--json":
+				o.json = true
+				continue
+			case "--dry-run":
+				o.dry = true
+				continue
+			case "--project", "--against", "-m", "--message":
+				if i+1 >= len(argv) {
+					fail("选项缺少参数 " + s)
+				}
+				i++
+				switch s {
+				case "--project":
+					o.project = argv[i]
+				case "--against":
+					o.against = argv[i]
+				default:
+					o.msg = argv[i]
+				}
+				continue
+			}
+			if strings.HasPrefix(s, "-") {
+				fail("未知选项 " + s)
+			}
+		}
+		if o.cmd == "" {
+			o.cmd = s
+		} else {
+			o.names = append(o.names, s)
+		}
+	}
+	if o.help {
+		return o
+	}
+	if o.cmd == "shared" {
+		if len(o.names) < 1 || len(o.names) > 2 || (o.names[0] != "sync" && o.names[0] != "watch") {
+			fail("用法: shared sync|watch [TASK]")
+		}
+	} else if n, ok := params[o.cmd]; !ok || len(o.names) != n {
+		fail("无效命令或参数，请查看 svn-wt --help")
+	}
+	if (o.cmd == "checkpoint" && o.msg == "") || (o.cmd == "resolve" && o.against == "") || (o.dry && o.cmd != "merge" && o.cmd != "rollback") {
+		fail("请检查命令选项")
+	}
+	return o
+}
+func unfinished(t *Task) bool {
+	return t.Pending != nil || t.Syncing != nil || t.State == "creating" || t.State == "removing"
+}
+func (p *Project) incomplete() bool {
+	for _, t := range p.tasks() {
+		if unfinished(t) {
+			return true
+		}
+	}
+	var n int
+	check(p.db.QueryRow("SELECT count(*) FROM merges WHERE state='pending'").Scan(&n))
+	return n > 0
+}
+func (p *Project) doctor() M {
+	issues := []string{}
+	interrupted := []M{}
+	for _, t := range p.tasks() {
+		if unfinished(t) {
+			issues = append(issues, t.Name+" 有未完成的操作")
+		} else if t.State != "removed" {
+			if e := catch(func() { p.worktree(t) }); e != nil {
+				issues = append(issues, e.Message)
+			}
+		}
+	}
+	for _, j := range p.batches("pending") {
+		b := j.Batch
+		var next any = M{"expected_final_state": b.After}
+		if b.Cursor < len(b.Steps) {
+			next = b.Steps[b.Cursor]
+		}
+		interrupted = append(interrupted, M{"id": j.ID, "completed_steps": b.Cursor, "total_steps": len(b.Steps), "next": next})
+		issues = append(issues, fmt.Sprintf("合并记录 %d 等待恢复", j.ID))
+	}
+	if f, e := os.ReadFile(filepath.Join(p.home, "watch-error")); e == nil {
+		issues = append(issues, string(f))
+	}
+	return M{"healthy": len(issues) == 0, "issues": issues, "interrupted": interrupted}
+}
+func (p *Project) recover() M {
+	done := []any{}
+	for _, t := range p.tasks() {
+		switch {
+		case t.State == "creating":
+			p.finishCreate(t)
+		case t.State == "removing":
+			p.finishRemove(t)
+		case t.Pending != nil:
+			p.finishCheckpoint(t)
+		case t.Syncing != nil:
+			p.finishSync(t)
+		default:
+			continue
+		}
+		done = append(done, t.Name)
+	}
+	for _, j := range p.batches("pending") {
+		svn(p.root, "cleanup", "--", ".")
+		p.replay(j.ID, j.Batch)
+		done = append(done, j.ID)
+	}
+	return M{"recovered": done}
+}
+func (p *Project) dispatch(o options) any {
+	a := o.names
+	switch o.cmd {
+	case "init", "config":
+		return M{"project": p.root, "config_file": filepath.Join(p.home, "config.toml"), "config": p.config()}
+	case "doctor":
+		return p.doctor()
+	case "recover":
+		return p.recover()
+	case "history":
+		return p.history()
+	case "list":
+		r := []M{}
+		for _, t := range p.tasks() {
+			r = append(r, M{"name": t.Name, "path": p.taskdir(t.Name), "state": t.State, "checkpoints": len(t.Checkpoints), "last_merge": t.LastMerge})
+		}
+		return r
+	}
+	if p.incomplete() {
+		fail("有中断的操作，请执行 doctor 和 recover")
+	}
+	switch o.cmd {
+	case "add":
+		return p.add(a[0])
+	case "rollback":
+		return p.rollback(must(strconv.ParseInt(a[0], 10, 64)), o.dry)
+	case "shared":
+		ts := p.tasks()
+		if len(a) == 2 {
+			ts = []*Task{p.task(a[1])}
+		}
+		r := []M{}
+		for _, t := range ts {
+			if len(a) == 2 || (t.State != "removed" && t.State != "archived") {
+				r = append(r, p.syncShared(t))
+			}
+		}
+		return r
+	}
+	t := p.task(a[0])
+	switch o.cmd {
+	case "path":
+		return M{"path": p.worktree(t)}
+	case "status":
+		return p.status(t)
+	case "diff":
+		s := p.live(t, true)
+		return M{"diff": p.diff(overlay(p.tree(t.Anchor), t.BaseOverlay), s.Files), "directories": changed(set(s.Dirs), set(t.BaseDirs)), "property_paths": changed(t.WorkProps, t.BaseProps)}
+	case "checkpoint":
+		return p.checkpoint(t, o.msg)
+	case "resolve":
+		return p.resolve(t, rel(a[1], false), o.against)
+	case "merge", "check":
+		return p.merge(t, o.dry || o.cmd == "check")
+	case "resume":
+		active(t)
+		sync := p.syncShared(t)
+		t.State = "active"
+		p.save(t)
+		return M{"name": t.Name, "path": p.taskdir(t.Name), "shared": sync}
+	case "archive":
+		p.requirePoint(t)
+		if t.LastMerge == nil || len(p.status(t)["pending"].([]string)) > 0 {
+			fail("任务还有未合入的修改或从未合入")
+		}
+		t.State = "archived"
+		p.save(t)
+		return M{"name": t.Name, "state": t.State}
+	case "remove":
+		return p.remove(t)
+	case "propset":
+		return p.prop(t, rel(a[1], false), a[2], &a[3])
+	case "propdel":
+		return p.prop(t, rel(a[1], false), a[2], nil)
+	}
+	fail("未知命令")
+	return nil
+}
+func (p *Project) watchTasks() []*Task {
+	var ts []*Task
+	for _, t := range p.tasks() {
+		if (t.State == "active" || t.State == "ready" || t.State == "merged") && len(t.Config.Shared) > 0 {
+			ts = append(ts, t)
+		}
+	}
+	return ts
+}
+func (p *Project) ensureWatcher() {
+	if len(p.watchTasks()) == 0 {
+		return
+	}
+	f := must(os.OpenFile(filepath.Join(p.home, "watch.lock"), os.O_CREATE|os.O_RDWR, 0600))
+	defer f.Close()
+	e := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	if e == syscall.EWOULDBLOCK {
+		return
+	}
+	check(e)
+	cmd := exec.Command(must(os.Executable()), "--internal-watch", p.root)
+	cmd.ExtraFiles = []*os.File{f}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	check(cmd.Start())
+	check(cmd.Process.Release())
+}
+func (p *Project) watch() {
+	var prev map[string]signature
+	owner := os.NewFile(3, "watch.lock")
+	if owner == nil {
+		return
+	}
+	defer owner.Close()
+	for exists(p.root) && exists(p.home) {
+		done := false
+		f := catch(func() {
+			close := p.open(false)
+			defer close()
+			ts := p.watchTasks()
+			if len(ts) == 0 {
+				done = true
+				return
+			}
+			if p.incomplete() {
+				return
+			}
+			now := map[string]signature{}
+			for _, t := range ts {
+				now["task:"+t.Name] = signature{}
+				for _, d := range t.Config.Shared {
+					path := p.root
+					if d != "." {
+						path = pathAt(p.root, d)
+					}
+					if !exists(path) {
+						continue
+					}
+					check(filepath.WalkDir(path, func(f string, entry os.DirEntry, e error) error {
+						if e != nil {
+							return e
+						}
+						n := must(filepath.Rel(p.root, f))
+						if entry.Name() == ".git" || entry.Name() == ".svn" || t.Config.excluded(n) || (entry.IsDir() && f != p.root && (exists(filepath.Join(f, ".svn")) || exists(filepath.Join(f, ".git")))) {
+							if entry.IsDir() {
+								return filepath.SkipDir
+							}
+							return nil
+						}
+						if !entry.IsDir() {
+							now["file:"+n] = signatureOf(must(entry.Info()))
+						}
+						return nil
+					}))
+				}
+			}
+			if !reflect.DeepEqual(prev, now) {
+				for _, t := range ts {
+					p.syncShared(t)
+				}
+				prev = now
+				os.Remove(filepath.Join(p.home, "watch-error"))
+			}
+		})
+		if done {
+			return
+		}
+		if f != nil && exists(p.home) {
+			os.WriteFile(filepath.Join(p.home, "watch-error"), []byte(f.Message), 0600)
+		}
+		time.Sleep(2 * time.Second)
+	}
+}
+func printResult(o options, r any) {
+	if !o.json {
+		if m, ok := r.(M); ok {
+			if o.cmd == "path" {
+				fmt.Println(m["path"])
+				return
+			}
+			if o.cmd == "diff" {
+				fmt.Print(m["diff"])
+				for _, n := range m["directories"].([]string) {
+					fmt.Println("目录变更 ", n)
+				}
+				for _, n := range m["property_paths"].([]string) {
+					fmt.Println("SVN 属性变更 ", n)
+				}
+				return
+			}
+			if m["dry_run"] == true {
+				for _, op := range m["operations"].([]M) {
+					fmt.Println(op["operation"], strings.Join(op["paths"].([]string), "  "))
+				}
+				fmt.Print(m["diff"])
+				if len(m["property_changes"].(map[string]M)) > 0 {
+					fmt.Println(string(jsonData(m["property_changes"])))
+				}
+				if len(m["paths"].([]string)) == 0 {
+					fmt.Println("没有待写入主工程的改动")
+				}
+				return
+			}
+		}
+	}
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetEscapeHTML(false)
+	if !o.json {
+		enc.SetIndent("", "  ")
+	}
+	check(enc.Encode(r))
+}
+func runCLI() int {
+	if len(os.Args) == 3 && os.Args[1] == "--internal-watch" {
+		project(os.Args[2]).watch()
+		return 0
+	}
+	o := parse(os.Args[1:])
+	if o.help {
+		fmt.Print(usage)
+		return 0
+	}
+	p := project(discover(o.project))
+	watch := o.cmd == "shared" && o.names[0] == "watch"
+	for {
+		var result any
+		func() {
+			close := p.open(o.cmd == "init")
+			defer close()
+			p.identity(o.cmd == "init")
+			result = p.dispatch(o)
+			switch o.cmd {
+			case "init", "add", "resume", "merge", "rollback", "recover", "shared":
+				if !p.incomplete() {
+					p.ensureWatcher()
+				}
+			}
+		}()
+		if !watch {
+			printResult(o, result)
+			if o.cmd == "doctor" && result.(M)["healthy"] == false {
+				return 1
+			}
+			return 0
+		}
+		for _, v := range result.([]M) {
+			if len(v["updated"].([]string))+len(v["local_edits"].([]string)) > 0 {
+				printResult(o, result)
+				break
+			}
+		}
+		time.Sleep(2 * time.Second)
+	}
+}
+func main() {
+	code := 0
+	if e := catch(func() { code = runCLI() }); e != nil {
+		if slices.Contains(os.Args[1:], "--json") {
+			fmt.Println(string(jsonData(e)))
+		} else {
+			fmt.Fprintln(os.Stderr, "svn-wt:", e.Message, strings.Join(e.Paths, " "))
+			for _, n := range keys(e.Against) {
+				fmt.Fprintln(os.Stderr, n, " --against", e.Against[n])
+			}
+		}
+		code = 1
+	}
+	os.Exit(code)
+}
