@@ -88,6 +88,17 @@ func newWorkflow(t *testing.T) *workflow {
 	w.svn("add", "common", "plain", "AGENTS.md")
 	w.svn("commit", "-m", "initial")
 	w.config = w.cli("init").ConfigFile
+	t.Cleanup(func() {
+		// Retire the fixture's management path under its lock before TempDir
+		// walks it. A last watcher tick can otherwise create watch-error
+		// between ReadDir and rmdir on teardown.
+		admin := filepath.Dir(w.config)
+		lock, err := os.Open(filepath.Join(admin, "lock"))
+		w.must(err)
+		defer lock.Close()
+		w.must(syscall.Flock(int(lock.Fd()), syscall.LOCK_EX))
+		w.must(os.Rename(admin, filepath.Join(root, "finished-management")))
+	})
 	return w
 }
 
