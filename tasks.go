@@ -153,6 +153,9 @@ func active(t *Task) {
 }
 func (p *Project) status(t *Task) M {
 	out := M{"name": t.Name, "state": t.State, "path": p.taskdir(t.Name), "anchor": t.Anchor, "baseline": t.Baseline, "tip": t.Tip, "last_merge": t.LastMerge, "checkpoints": t.Checkpoints}
+	if t.Retirement != nil {
+		out["retirement"] = t.Retirement
+	}
 	if t.Recovered != "" {
 		out["recovered_files"] = t.Recovered
 	}
@@ -179,7 +182,9 @@ func (p *Project) requirePoint(t *Task) {
 func (p *Project) checkpoint(t *Task, msg string) M {
 	active(t)
 	wd := p.worktree(t)
-	s := p.live(t, true)
+	s := p.scan(wd, t.Config, t.Boundaries, true)
+	dirs := managed(s.Dirs, t.Config)
+	extraDirs := difference(s.Dirs, dirs)
 	staged := git(wd, "diff", "--cached", "--name-only", "-z", "--")
 	if len(staged) > 0 {
 		idx := p.tree(trim(git(wd, "write-tree")))
@@ -217,7 +222,7 @@ func (p *Project) checkpoint(t *Task, msg string) M {
 			delete(pr, n)
 		}
 	}
-	t.Pending = &PendingPoint{Checkpoint{id, msg}, parent, pr, s.Dirs}
+	t.Pending = &PendingPoint{Checkpoint: Checkpoint{id, msg}, Parent: parent, Props: pr, Dirs: dirs, ExtraDirs: &extraDirs}
 	p.save(t)
 	p.finishCheckpoint(t)
 	return M{"name": t.Name, "checkpoint": id, "number": len(t.Checkpoints)}
@@ -236,6 +241,7 @@ func (p *Project) finishCheckpoint(t *Task) {
 	p.snapshot(t, v.Commit, v.Dirs, v.Props)
 	t.Tip = v.Commit
 	t.TipDirs = v.Dirs
+	t.TipExtraDirs = v.ExtraDirs
 	t.TipOverlay = Tree{}
 	t.TipProps = v.Props
 	t.WorkProps = v.Props

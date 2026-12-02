@@ -126,6 +126,33 @@ svn-wt rollback 2
 
 撤回以合并批次为单位，同一任务从最近一次合并开始。文本修改采用反向三方合并。结构变更、SVN 状态或内容存在无法安全处理的重叠时会停止。撤回成功后可以继续修改或重新合回。远程已提交的历史由原生 SVN 管理。
 
+### 由接替任务退役旧副本
+
+A 已保存检查点，B 接手后合回本地主工程时，可以用 `retire` 回收 A 的工作目录。使用 A 最后一次 `checkpoint` 返回的完整对象 ID，以及 B 的 `merge` 返回的批次号。B 已归档或已回收时也可以操作。
+
+```sh
+svn-wt retire A --by B --checkpoint "$a_checkpoint" --merge-id "$b_merge_id" --dry-run --json
+```
+
+预览从 A 上次合入的状态（首次合入前用创建时的基线）列出待交接改动。JSON 的 `retirement` 对象包含以下字段。
+
+- `covered` 列出 B 的指定批次直接证明的改动。每项包含路径、类型、A 的 `before` 和 `after`，有批次记录时还提供 `batch.before` 和 `batch.after`。节点值包含类型或模式及 Git 对象 ID，空目录用 `["dir",""]` 表示，缺失用 `null` 表示。SVN 属性按键列出，属性值为 Base64。
+- `needs_review` 列出待人工核对的差异。常见原因有 `different_result`（重写或属性值不同）、`deleted_in_batch`（B 删除了 A 要保留的路径）、`not_in_batch`（该批次未记录该路径）、`not_changed_in_batch`（该批次未改变这项内容）和 `different_change`（实际变化与 A 的变化不同）。
+- `preview_id` 将两项任务、检查点、合并批次和具体差异绑定到此次预览。例如 B 在批次 12 合入 A 的文件，随后批次 13 只改了别处。此时要用 13 重新预览。只在 12 合入的文件会列入 `needs_review`。同一文件的修改分属两个批次时，按文件比较 A 和指定批次的起点与终点，两端都吻合才自动覆盖。SVN 属性逐键比较，并核对属性所属节点。
+
+```sh
+# 从预览 JSON 取 retirement.preview_id。needs_review 为空时直接执行
+svn-wt retire A --by B --checkpoint "$a_checkpoint" --merge-id "$b_merge_id" --preview "$preview_id" --json
+
+# needs_review 有条目时，逐项核对后显式接受这一份清单
+svn-wt retire A --by B --checkpoint "$a_checkpoint" --merge-id "$b_merge_id" --preview "$preview_id" --accept-review --json
+svn-wt status A --json
+```
+
+执行时会复核 A 的检查点及合并基线，以及 B 当前检查点对应的最近一次有效合并。过期凭据或已撤回的批次会报错。A 有本机未跟踪文件时，命令以非零状态退出，在 `paths` 中列出路径并保留工作目录。请先核对备份，将文件移出工作目录后重试。检查会遍历实际目录，包括被忽略或排除的文件和嵌套的版本管理目录。未保存修改、暂存内容、Git 工作区锁及异常挂载也会阻止回收。
+
+成功后 A 的状态为 `removed`，`status A --json` 保留 `retirement` 凭据、覆盖清单和人工确认结果。A 的检查点、原合并记录和主 SVN 工作副本保持原样。重复执行相同凭据会返回已完成记录。遇到中断时，执行 `doctor --json` 查看未完成的退役，再用 `recover --json` 接续。开始清理后，工具隔离该任务的 Git 登记并锁定索引，逐个核验和回收文件。此时任务目录可能已部分清理。普通文件在最后核验和删除时使用 Linux 读租约；如有进程仍以写方式打开文件，关闭写入方后可重试。遇到新增文件或权限问题，按报告路径核对备份或恢复目录写权限，再运行 `recover`。
+
 ## 状态、存储和恢复
 
 `svn-wt list` 查看任务，`status TASK` 区分未记录和待合入的变更，`diff TASK` 查看相对上次合入状态的工作差异。命令支持 `--json`，错误以非零退出码返回。

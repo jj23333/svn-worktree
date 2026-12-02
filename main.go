@@ -20,12 +20,14 @@ func pointRef(t *Task) string {
 }
 
 type options struct {
-	project, cmd, msg, against string
-	names                      []string
-	json, dry, help            bool
+	project, cmd, msg, against       string
+	by, checkpoint, mergeID, preview string
+	acceptReview                     bool
+	names                            []string
+	json, dry, help                  bool
 }
 
-var params = map[string]int{"init": 0, "config": 0, "list": 0, "doctor": 0, "recover": 0, "history": 0, "add": 1, "path": 1, "status": 1, "diff": 1, "resume": 1, "archive": 1, "remove": 1, "checkpoint": 1, "check": 1, "merge": 1, "rollback": 1, "resolve": 2, "propset": 4, "propdel": 3}
+var params = map[string]int{"init": 0, "config": 0, "list": 0, "doctor": 0, "recover": 0, "history": 0, "add": 1, "path": 1, "status": 1, "diff": 1, "resume": 1, "archive": 1, "remove": 1, "retire": 1, "checkpoint": 1, "check": 1, "merge": 1, "rollback": 1, "resolve": 2, "propset": 4, "propdel": 3}
 
 const usage = `svn-wt [--project PATH] [--json] COMMAND
 
@@ -37,10 +39,14 @@ const usage = `svn-wt [--project PATH] [--json] COMMAND
   shared sync [TASK] | shared watch [TASK]
   propset TASK PATH KEY VALUE | propdel TASK PATH KEY
   archive TASK | remove TASK
+  retire TASK --by SUCCESSOR --checkpoint OID --merge-id ID
+         (--dry-run | --preview PREVIEW_ID [--accept-review])
 `
 
 func parse(argv []string) options {
 	o := options{project: "."}
+	values := map[string]*string{"--project": &o.project, "--against": &o.against, "-m": &o.msg, "--message": &o.msg,
+		"--by": &o.by, "--checkpoint": &o.checkpoint, "--merge-id": &o.mergeID, "--preview": &o.preview}
 	literal := false
 	for i := 0; i < len(argv); i++ {
 		s := argv[i]
@@ -49,15 +55,15 @@ func parse(argv []string) options {
 			if strings.HasPrefix(s, "-m") && len(s) > 2 && !strings.HasPrefix(s, "--") {
 				key, value, inline = "-m", s[2:], true
 			}
-			if inline && slices.Contains([]string{"--project", "--against", "-m", "--message"}, key) {
-				switch key {
-				case "--project":
-					o.project = value
-				case "--against":
-					o.against = value
-				default:
-					o.msg = value
+			if dst := values[key]; dst != nil {
+				if !inline {
+					i++
+					if i == len(argv) {
+						fail("选项缺少参数 " + key)
+					}
+					value = argv[i]
 				}
+				*dst = value
 				continue
 			}
 			switch s {
@@ -73,19 +79,8 @@ func parse(argv []string) options {
 			case "--dry-run":
 				o.dry = true
 				continue
-			case "--project", "--against", "-m", "--message":
-				if i+1 >= len(argv) {
-					fail("选项缺少参数 " + s)
-				}
-				i++
-				switch s {
-				case "--project":
-					o.project = argv[i]
-				case "--against":
-					o.against = argv[i]
-				default:
-					o.msg = argv[i]
-				}
+			case "--accept-review":
+				o.acceptReview = true
 				continue
 			}
 			if strings.HasPrefix(s, "-") {
@@ -108,7 +103,17 @@ func parse(argv []string) options {
 	} else if n, ok := params[o.cmd]; !ok || len(o.names) != n {
 		fail("无效命令或参数，请查看 svn-wt --help")
 	}
-	if (o.cmd == "checkpoint" && o.msg == "") || (o.cmd == "resolve" && o.against == "") || (o.dry && o.cmd != "merge" && o.cmd != "rollback") {
+	if o.cmd == "retire" {
+		if o.by == "" || o.checkpoint == "" || o.mergeID == "" {
+			fail("retire 需要 --by、--checkpoint 和 --merge-id")
+		}
+		if (o.dry && (o.preview != "" || o.acceptReview)) || (!o.dry && o.preview == "") {
+			fail("请先用 --dry-run 预览，再用 --preview 执行")
+		}
+	} else if o.by != "" || o.checkpoint != "" || o.mergeID != "" || o.preview != "" || o.acceptReview {
+		fail("接替退役选项仅用于 retire")
+	}
+	if (o.cmd == "checkpoint" && o.msg == "") || (o.cmd == "resolve" && o.against == "") || (o.dry && o.cmd != "merge" && o.cmd != "rollback" && o.cmd != "retire") {
 		fail("请检查命令选项")
 	}
 	return o
@@ -132,6 +137,9 @@ func (p *Project) doctor() M {
 	for _, t := range p.tasks() {
 		if unfinished(t) {
 			issues = append(issues, t.Name+" 有未完成的操作")
+			if r := t.Retirement; r != nil && t.State == "removing" {
+				interrupted = append(interrupted, M{"kind": "retire", "task": t.Name, "successor": r.Successor, "merge_id": r.MergeID, "preview_id": r.PreviewID})
+			}
 		} else if t.State != "removed" {
 			if e := catch(func() { p.worktree(t) }); e != nil {
 				issues = append(issues, e.Message)
@@ -165,7 +173,11 @@ func (p *Project) recover() M {
 		case t.State == "creating":
 			p.finishCreate(t)
 		case t.State == "removing":
-			p.finishRemove(t)
+			if t.Retirement != nil {
+				p.recoverRetire(t)
+			} else {
+				p.finishRemove(t)
+			}
 		case t.Pending != nil:
 			p.finishCheckpoint(t)
 		case t.Syncing != nil:
@@ -219,6 +231,12 @@ func (p *Project) dispatch(o options) any {
 		return r
 	}
 	if p.incomplete() {
+		if o.cmd == "retire" {
+			t := p.task(a[0])
+			if t.State == "removing" && t.Retirement != nil && t.RetireCleanup == nil {
+				return p.retire(t, o)
+			}
+		}
 		fail("有中断的操作，请执行 doctor 和 recover")
 	}
 	switch o.cmd {
@@ -271,6 +289,8 @@ func (p *Project) dispatch(o options) any {
 		return M{"name": t.Name, "state": t.State}
 	case "remove":
 		return p.remove(t)
+	case "retire":
+		return p.retire(t, o)
 	case "propset":
 		return p.prop(t, rel(a[1], false), a[2], &a[3])
 	case "propdel":
@@ -388,7 +408,7 @@ func printResult(o options, r any) {
 				}
 				return
 			}
-			if m["dry_run"] == true {
+			if m["dry_run"] == true && o.cmd != "retire" {
 				for _, op := range m["operations"].([]M) {
 					fmt.Println(op["operation"], strings.Join(op["paths"].([]string), "  "))
 				}
@@ -448,7 +468,7 @@ func runCLI() int {
 		}()
 		if !watch {
 			printResult(o, result)
-			if o.cmd == "recover" && result.(M)["error"] != nil {
+			if (o.cmd == "recover" || o.cmd == "retire") && result.(M)["error"] != nil {
 				return 1
 			}
 			if (o.cmd == "status" || o.cmd == "add") && result.(M)["externals_ready"] == false {

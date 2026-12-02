@@ -50,7 +50,7 @@ func TestLiveReadonlyExternals(t *testing.T) {
 	home := filepath.Dir(w.config)
 	// Always detach mounts before testing.T removes the parent temp directory.
 	t.Cleanup(func() {
-		for _, task := range []string{"A", "B"} {
+		for _, task := range []string{"A", "B", "C"} {
 			for _, n := range []string{csv, aux} {
 				exec.Command("fusermount3", "-u", "--", filepath.Join(home, "worktrees", task, n)).Run()
 			}
@@ -172,7 +172,24 @@ func TestLiveReadonlyExternals(t *testing.T) {
 		w.reject("resume", "A")
 	}()
 	w.eq(state("A", 0).Ready, true)
-	w.merge("A")
+	c := w.add("C")
+	w.write(c, "plain", "intended change")
+	point := w.cli("checkpoint", "C", "-m", "handed over").Checkpoint
+	merge := w.merge("A")
+	retire := []string{"retire", "C", "--by", "A", "--checkpoint", point, "--merge-id", merge}
+	plan := w.retirement(0, retire, "--dry-run").Retirement
+	w.eq(len(plan.NeedsReview), 0)
+	w.eq(state("C", 0).Ready, true)
+	w.run(w.root, "fusermount3", "-u", "--", filepath.Join(c, csv))
+	w.must(os.Chmod(filepath.Join(c, csv), 0755))
+	w.write(c, csv+"/mine", "keep local")
+	w.eq(w.retirement(1, retire, "--preview", plan.PreviewID).Paths, []string{filepath.Join(c, csv)})
+	w.eq(w.read(c, csv+"/mine"), "keep local")
+	w.eq(w.read(c, aux+"/new.csv"), "added\n")
+	w.remove(c, csv+"/mine")
+	w.retirement(0, retire, "--preview", plan.PreviewID)
+	w.exists(c, ".", false)
+	w.eq(state("B", 0).Ready, true)
 	w.cli("archive", "A")
 	w.cli("remove", "A")
 	w.exists(a, ".", false)
