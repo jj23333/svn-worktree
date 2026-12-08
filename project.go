@@ -333,6 +333,7 @@ type Task struct {
 	LastMerge      *int64                `json:"last_merge"`
 	Checkpoints    []Checkpoint          `json:"checkpoints"`
 	Pending        *PendingPoint         `json:"pending_checkpoint,omitempty"`
+	SharedPending  []string              `json:"shared_pending,omitempty"`
 	Syncing        map[string][2]Node    `json:"syncing,omitempty"`
 	Resolutions    map[string]Resolution `json:"resolutions,omitempty"`
 	Recovered      string                `json:"recovered_files,omitempty"`

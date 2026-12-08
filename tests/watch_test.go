@@ -13,7 +13,7 @@ import (
 func TestForegroundWatchOwnsProjectWatcher(t *testing.T) {
 	w := newWorkflow(t)
 	a := w.add("A")
-	w.write(a, "AGENTS.md", "local")
+
 	w.write(w.wc, "AGENTS.md", "upstream")
 	cmd := exec.Command(w.binary, "--project", w.wc, "--json", "shared", "watch", "A")
 	stdout, err := cmd.StdoutPipe()
@@ -33,6 +33,7 @@ func TestForegroundWatchOwnsProjectWatcher(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("foreground watch timed out")
 	}
+	w.eq(w.read(a, "AGENTS.md"), "rules v1\n")
 	w.cli("init")
 	w.must(cmd.Process.Signal(syscall.SIGTERM))
 	_ = cmd.Wait()

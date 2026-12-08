@@ -172,6 +172,7 @@ func (p *Project) status(t *Task) M {
 	case "removed", "creating", "removing":
 		return out
 	}
+	out["shared_pending"] = append([]string{}, t.SharedPending...)
 	snap := p.live(t, false)
 	tip := p.tip(t)
 	base := overlay(p.tree(t.Anchor), t.BaseOverlay)
@@ -258,41 +259,65 @@ func (p *Project) finishCheckpoint(t *Task) {
 	t.Pending = nil
 	p.save(t)
 }
-func (p *Project) syncShared(t *Task) M {
+
+// Compare only the source snapshot and the task baseline. Watchers must never
+// open the live worktree for writing, even when its contents appear clean.
+func (p *Project) sharedChanges(t *Task, store bool) (Tree, Tree, []string) {
 	active(t)
 	c := t.Config
-	updated, skipped := []string{}, []string{}
-	if len(c.Shared) > 0 {
-		c.Include = c.Shared
-		up := p.scan(p.root, c, boundaries(entries(p.root, "--", ".")), true).Files
-		wd := p.worktree(t)
-		base := overlay(p.tree(t.Anchor), t.BaseOverlay)
-		tip := p.tip(t)
-		for n := range base {
-			if !within(n, c.Shared) {
-				delete(base, n)
-			}
+	if len(c.Shared) == 0 {
+		return nil, nil, []string{}
+	}
+	c.Include = c.Shared
+	up := p.scan(p.root, c, boundaries(entries(p.root, "--", ".")), store).Files
+	base := overlay(p.tree(t.Anchor), t.BaseOverlay)
+	for n := range base {
+		if !within(n, c.Shared) {
+			delete(base, n)
 		}
+	}
+	return base, up, changed(base, up)
+}
+func (p *Project) recordSharedPending(t *Task, paths []string) {
+	if !slices.Equal(t.SharedPending, paths) {
+		t.SharedPending = paths
+		p.save(t)
+	}
+}
+func (p *Project) detectShared(t *Task) M {
+	_, _, paths := p.sharedChanges(t, false)
+	p.recordSharedPending(t, paths)
+	return M{"name": t.Name, "shared_pending": paths}
+}
+func (p *Project) syncShared(t *Task) M {
+	base, up, paths := p.sharedChanges(t, true)
+	updated, skipped := []string{}, []string{}
+	if len(paths) > 0 {
+		wd := p.worktree(t)
+		tip := p.tip(t)
+		staged := set(strings.Split(trimNUL(git(wd, "diff", "--cached", "--no-renames", "--ita-visible-in-index", "--name-only", "-z", "--")), "\x00"))
 		pending := map[string][2]Node{}
-		for _, n := range changed(base, up) {
+		for _, n := range paths {
 			var local Node
-			if f := catch(func() { local = p.node(pathAt(wd, n), false) }); f != nil || local != base[n] || tip[n] != base[n] {
+			if staged[n] || tip[n] != base[n] || catch(func() { local = p.node(pathAt(wd, n), false) }) != nil || local != base[n] {
 				skipped = append(skipped, n)
 				continue
 			}
 			pending[n] = [2]Node{base[n], up[n]}
 		}
 		if len(pending) > 0 {
+			t.SharedPending = paths
 			t.Syncing = pending
 			p.save(t)
-			skip := p.finishSync(t)
+			skip := p.finishSync(t, true)
 			skipped = union(skipped, skip)
 			updated = difference(keys(pending), skip)
 		}
 	}
-	return M{"name": t.Name, "updated": updated, "local_edits": skipped}
+	p.recordSharedPending(t, skipped)
+	return M{"name": t.Name, "updated": updated, "local_edits": skipped, "shared_pending": skipped}
 }
-func (p *Project) finishSync(t *Task) []string {
+func (p *Project) finishSync(t *Task, apply bool) []string {
 	wd := p.worktree(t)
 	skipped := []string{}
 	for _, n := range keys(t.Syncing) {
@@ -303,16 +328,20 @@ func (p *Project) finishSync(t *Task) []string {
 			skipped = append(skipped, n)
 			continue
 		}
-		if now == pair[0] {
+		if now != pair[1] {
+			if !apply || now != pair[0] {
+				skipped = append(skipped, n)
+				continue
+			}
 			check(os.MkdirAll(filepath.Dir(path), 0755))
 			p.put(path, pair[1])
-		} else if now != pair[1] {
-			skipped = append(skipped, n)
-			continue
 		}
 		t.BaseOverlay[n] = pair[1]
 		t.TipOverlay[n] = pair[1]
 	}
+	// Recovery accounts for already-installed files. The rest await an
+	// explicit sync, including when reading a journal from an older binary.
+	t.SharedPending = union(difference(t.SharedPending, keys(t.Syncing)), skipped)
 	t.Syncing = nil
 	p.save(t)
 	return skipped

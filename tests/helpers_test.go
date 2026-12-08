@@ -57,6 +57,7 @@ type result struct {
 	Against                        map[string]string
 	Diff, Error, State             string
 	Healthy                        bool
+	SharedPending                  []string `json:"shared_pending"`
 	LocalEdits                     []string `json:"local_edits"`
 	Interrupted                    []struct {
 		Completed int `json:"completed_steps"`

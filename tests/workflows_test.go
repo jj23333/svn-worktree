@@ -122,7 +122,7 @@ func TestResolveContentConflict(t *testing.T) {
 	w.contains(w.read(w.wc, "common"), "post-review edit")
 }
 
-func TestSharedAutomaticAndIsolated(t *testing.T) {
+func TestSharedNotificationAndExplicitSync(t *testing.T) {
 	w := newWorkflow(t)
 	a, b := w.add("A"), w.add("B")
 	w.write(a, "AGENTS.md", "proposed rules")
@@ -130,9 +130,16 @@ func TestSharedAutomaticAndIsolated(t *testing.T) {
 	w.checkpoint("A")
 	w.merge("A")
 	end := time.Now().Add(10 * time.Second)
-	for w.read(b, "AGENTS.md") != "proposed rules" && time.Now().Before(end) {
+	for len(w.cli("status", "B").SharedPending) == 0 && time.Now().Before(end) {
+		if w.read(b, "AGENTS.md") != "rules v1\n" {
+			t.Fatal("watcher overwrote task B")
+		}
 		time.Sleep(100 * time.Millisecond)
 	}
+	w.eq(w.cli("status", "B").SharedPending, []string{"AGENTS.md"})
+	w.cli("resume", "B")
+	w.eq(w.read(b, "AGENTS.md"), "rules v1\n")
+	w.list("shared", "sync", "B")
 	w.eq(w.read(b, "AGENTS.md"), "proposed rules")
 	w.eq(w.cli("status", "B").Uncheckpointed, []string{})
 }

@@ -95,6 +95,7 @@ type response struct {
 	Path           string
 	MergeID        int `json:"merge_id"`
 	Against        map[string]string
+	SharedPending  []string `json:"shared_pending"`
 	Uncheckpointed []string
 	Recovered      []json.RawMessage
 }
@@ -259,11 +260,20 @@ func recovery(s sample) {
 	a, b := s.add("add_first", "A"), s.add("add_second", "B")
 	start := time.Now()
 	write(filepath.Join(s.wc, "AGENTS.md"), "changed rules")
-	for contents(filepath.Join(a, "AGENTS.md")) != "changed rules" || contents(filepath.Join(b, "AGENTS.md")) != "changed rules" {
-		require(time.Since(start) < 30*time.Second, "shared update timed out")
-		time.Sleep(10 * time.Millisecond)
+	for _, task := range []string{"A", "B"} {
+		for len(object([]byte(run(s.wc, s.bin, "--json", "status", task))).SharedPending) == 0 {
+			require(time.Since(start) < 30*time.Second, "shared notification timed out")
+			time.Sleep(100 * time.Millisecond)
+		}
 	}
-	s.record("watch_propagation", 1, time.Since(start), "", "", "")
+	s.record("watch_notification", 1, time.Since(start), "", "", "")
+	for _, wd := range []string{a, b} {
+		require(contents(filepath.Join(wd, "AGENTS.md")) == "rules\n", "unexpected background write")
+	}
+	s.bench("apply_shared_updates", "shared", "sync")
+	for _, wd := range []string{a, b} {
+		require(contents(filepath.Join(wd, "AGENTS.md")) == "changed rules", "shared sync failed")
+	}
 	check(os.Rename(filepath.Join(a, "edit.txt"), filepath.Join(a, "moved.txt")))
 	s.bench("checkpoint_rename", "checkpoint", "A", "-m", "move")
 	env := must(testutil.CrashSVN(s.root, s.wc, "move"))

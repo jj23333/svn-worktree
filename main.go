@@ -36,7 +36,8 @@ const usage = `svn-wt [--project PATH] [--json] COMMAND
   checkpoint TASK -m MESSAGE
   check TASK | merge TASK [--dry-run] | rollback ID [--dry-run]
   resolve TASK PATH --against OID
-  shared sync [TASK] | shared watch [TASK]
+  shared watch [TASK]       检测并报告待更新路径
+  shared sync [TASK]        暂停目标任务写入后应用更新
   propset TASK PATH KEY VALUE | propdel TASK PATH KEY
   discard TASK (--dry-run | --preview PREVIEW_ID)
   archive TASK | remove TASK
@@ -191,7 +192,7 @@ func (p *Project) recover() M {
 		case t.Pending != nil:
 			p.finishCheckpoint(t)
 		case t.Syncing != nil:
-			p.finishSync(t)
+			p.finishSync(t, false)
 		default:
 			continue
 		}
@@ -262,7 +263,11 @@ func (p *Project) dispatch(o options) any {
 		r := []M{}
 		for _, t := range ts {
 			if len(a) == 2 || (t.State != "removed" && t.State != "archived") {
-				r = append(r, p.syncShared(t))
+				if a[0] == "watch" {
+					r = append(r, p.detectShared(t))
+				} else {
+					r = append(r, p.syncShared(t))
+				}
 			}
 		}
 		return r
@@ -285,7 +290,7 @@ func (p *Project) dispatch(o options) any {
 	case "resume":
 		active(t)
 		p.ensureViews(t)
-		sync := p.syncShared(t)
+		sync := p.detectShared(t)
 		t.State = "active"
 		p.save(t)
 		return M{"name": t.Name, "path": p.taskdir(t.Name), "shared": sync}
@@ -402,7 +407,7 @@ func (p *Project) watch() {
 			}
 			now := map[string]signature{}
 			for _, t := range ts {
-				now["task:"+t.Name] = signature{}
+				now["task:"+t.Name+":"+t.Anchor] = signature{}
 				for _, d := range t.Config.Shared {
 					path := p.root
 					if d != "." {
@@ -431,7 +436,7 @@ func (p *Project) watch() {
 			}
 			if !reflect.DeepEqual(prev, now) {
 				for _, t := range ts {
-					p.syncShared(t)
+					p.detectShared(t)
 				}
 				prev = now
 				os.Remove(filepath.Join(p.home, "watch-error"))
@@ -539,7 +544,7 @@ func runCLI() int {
 			return 0
 		}
 		for _, v := range result.([]M) {
-			if len(v["updated"].([]string))+len(v["local_edits"].([]string)) > 0 {
+			if len(v["shared_pending"].([]string)) > 0 {
 				printResult(o, result)
 				break
 			}
