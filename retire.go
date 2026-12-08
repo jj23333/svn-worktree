@@ -223,3 +223,31 @@ func (p *Project) recoverRetire(t *Task) {
 	}
 	p.finishRetire(t, false)
 }
+
+// Discard uses the same inventory, isolated Git index and resumable file
+// cleanup as retirement. Baseline and checkpoint refs survive both operations.
+func (p *Project) discard(t *Task, o options) M {
+	if t.State == "removed" && t.DiscardPreview != "" && t.DiscardPreview == o.preview {
+		return M{"state": t.State, "preview_id": t.DiscardPreview}
+	}
+	active(t)
+	var merged bool
+	check(p.db.QueryRow("SELECT EXISTS(SELECT 1 FROM merges WHERE task=? AND kind='merge')", t.Name).Scan(&merged))
+	if merged || t.LastMerge != nil {
+		fail("任务已有合并记录，不能取消；已合入的任务请使用 archive/remove")
+	}
+	c := p.prepareRetire(t)
+	id := fmt.Sprintf("%x", sha256.Sum256(jsonData([]any{"discard-v1", p.root, t.Name, t.Baseline, t.Tip, t.Checkpoints, t.TipOverlay, c})))
+	out := M{"dry_run": o.dry, "name": t.Name, "path": p.taskdir(t.Name), "checkpoint_count": len(t.Checkpoints), "retained_tip": t.Tip, "pending": p.status(t)["pending"], "preview_id": id, "state": t.State}
+	if o.dry {
+		return out
+	}
+	if o.preview != id {
+		fail("取消预览已过期，请重新运行 discard --dry-run")
+	}
+	t.State, t.DiscardPreview, t.RetireCleanup = "removing", id, c
+	p.save(t)
+	p.finishRetire(t, true)
+	out["state"] = t.State
+	return out
+}

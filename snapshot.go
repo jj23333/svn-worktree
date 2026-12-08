@@ -250,27 +250,15 @@ func atomicFile(path string, fn func(*os.File)) {
 }
 func syncDir(path string) { f := must(os.Open(path)); defer f.Close(); check(f.Sync()) }
 
-// Cache entries are hints for snapshots. Actual integration preimages are hashed
-// independently. ctime also invalidates equal-size edits with restored mtimes.
-func (p *Project) scan(root string, c Config, boundaries []string, store bool) Snapshot {
-	out := Snapshot{Tree{}, []string{}}
+// walkSnapshot applies the same boundaries to the preflight and object import.
+// Directories are reported with nil info; file sizes come from lstat.
+func (p *Project) walkSnapshot(root string, c Config, boundaries []string, visit func(string, os.FileInfo)) {
 	excluded := set(boundaries)
 	if len(c.ReadonlyExternals) > 0 && root != p.root {
 		for _, n := range externalBoundaries(root) {
 			excluded[n] = true
 		}
 	}
-	cachePath := filepath.Join(p.home, fmt.Sprintf("stat-%x.json", sha256.Sum256([]byte(root))))
-	cache := map[string]cachedFile{}
-	if b, e := os.ReadFile(cachePath); e == nil {
-		cache = decode[map[string]cachedFile](b)
-	} else if !errors.Is(e, os.ErrNotExist) {
-		check(e)
-	}
-	pending := []string{}
-	stats := map[string]signature{}
-	var knownIDs []string
-	dirty := false
 	check(filepath.WalkDir(root, func(path string, d os.DirEntry, e error) error {
 		if e != nil {
 			return e
@@ -284,22 +272,49 @@ func (p *Project) scan(root string, c Config, boundaries []string, store bool) S
 			if skip || exists(filepath.Join(path, ".svn")) || exists(filepath.Join(path, ".git")) {
 				return filepath.SkipDir
 			}
-			out.Dirs = append(out.Dirs, n)
+			visit(n, nil)
 			return nil
 		}
 		if skip || !c.selected(n) {
 			return nil
 		}
 		fi := must(d.Info())
-		sig := signatureOf(fi)
+
 		mode := modeOf(fi)
 		if mode == "120000" {
 			linkSafe(root, n, must(os.Readlink(path)))
 		}
+		visit(n, fi)
+		return nil
+	}))
+}
+
+// Cache entries are hints for snapshots. Actual integration preimages are hashed
+// independently. ctime also invalidates equal-size edits with restored mtimes.
+func (p *Project) scan(root string, c Config, boundaries []string, store bool) Snapshot {
+	out := Snapshot{Tree{}, []string{}}
+	cachePath := filepath.Join(p.home, fmt.Sprintf("stat-%x.json", sha256.Sum256([]byte(root))))
+	cache := map[string]cachedFile{}
+	if b, e := os.ReadFile(cachePath); e == nil {
+		cache = decode[map[string]cachedFile](b)
+	} else if !errors.Is(e, os.ErrNotExist) {
+		check(e)
+	}
+	pending := []string{}
+	stats := map[string]signature{}
+	var knownIDs []string
+	dirty := false
+	p.walkSnapshot(root, c, boundaries, func(n string, fi os.FileInfo) {
+		if fi == nil {
+			out.Dirs = append(out.Dirs, n)
+			return
+		}
+		path := filepath.Join(root, n)
+		sig := signatureOf(fi)
 		v := cache[n]
 		if v.Stat == sig && (!store || v.Stored) {
 			out.Files[n] = v.Node
-			return nil
+			return
 		}
 		if store && fi.Mode().IsRegular() {
 			pending = append(pending, n)
@@ -307,14 +322,13 @@ func (p *Project) scan(root string, c Config, boundaries []string, store bool) S
 			if v.Stat == sig {
 				knownIDs = append(knownIDs, v.Node[1])
 			}
-			return nil
+			return
 		}
 		val := p.node(path, store)
 		out.Files[n] = val
 		cache[n] = cachedFile{sig, val, store}
 		dirty = true
-		return nil
-	}))
+	})
 	if len(pending) > 0 {
 		var input strings.Builder
 		found := p.storedBlobs(knownIDs)

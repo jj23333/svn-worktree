@@ -247,6 +247,7 @@ func linkSafe(root, n, dst string) {
 }
 
 type Config struct {
+	SensitivePatterns []string `json:"sensitive_patterns,omitempty" toml:"sensitive_patterns"`
 	Include           []string `json:"include" toml:"include"`
 	Exclude           []string `json:"exclude" toml:"exclude"`
 	Shared            []string `json:"shared" toml:"shared"`
@@ -312,31 +313,32 @@ type PendingPoint struct {
 	ExtraDirs *[]string  `json:"extra_dirs,omitempty"`
 }
 type Task struct {
-	Name          string                `json:"name"`
-	Config        Config                `json:"config"`
-	Boundaries    []string              `json:"boundaries"`
-	Baseline      string                `json:"baseline"`
-	Anchor        string                `json:"anchor"`
-	Tip           string                `json:"tip"`
-	BaseOverlay   Tree                  `json:"base_overlay"`
-	TipOverlay    Tree                  `json:"tip_overlay"`
-	BaseProps     Properties            `json:"base_props"`
-	TipProps      Properties            `json:"tip_props"`
-	WorkProps     Properties            `json:"work_props"`
-	BaseDirs      []string              `json:"base_dirs"`
-	TipDirs       []string              `json:"tip_dirs"`
-	TipExtraDirs  *[]string             `json:"tip_extra_dirs,omitempty"`
-	Dirs          []string              `json:"dirs,omitempty"`
-	State         string                `json:"state"`
-	Created       int64                 `json:"created"`
-	LastMerge     *int64                `json:"last_merge"`
-	Checkpoints   []Checkpoint          `json:"checkpoints"`
-	Pending       *PendingPoint         `json:"pending_checkpoint,omitempty"`
-	Syncing       map[string][2]Node    `json:"syncing,omitempty"`
-	Resolutions   map[string]Resolution `json:"resolutions,omitempty"`
-	Recovered     string                `json:"recovered_files,omitempty"`
-	Retirement    *Retirement           `json:"retirement,omitempty"`
-	RetireCleanup *retireCleanup        `json:"retire_cleanup,omitempty"`
+	Name           string                `json:"name"`
+	Config         Config                `json:"config"`
+	Boundaries     []string              `json:"boundaries"`
+	Baseline       string                `json:"baseline"`
+	Anchor         string                `json:"anchor"`
+	Tip            string                `json:"tip"`
+	BaseOverlay    Tree                  `json:"base_overlay"`
+	TipOverlay     Tree                  `json:"tip_overlay"`
+	BaseProps      Properties            `json:"base_props"`
+	TipProps       Properties            `json:"tip_props"`
+	WorkProps      Properties            `json:"work_props"`
+	BaseDirs       []string              `json:"base_dirs"`
+	TipDirs        []string              `json:"tip_dirs"`
+	TipExtraDirs   *[]string             `json:"tip_extra_dirs,omitempty"`
+	Dirs           []string              `json:"dirs,omitempty"`
+	State          string                `json:"state"`
+	Created        int64                 `json:"created"`
+	LastMerge      *int64                `json:"last_merge"`
+	Checkpoints    []Checkpoint          `json:"checkpoints"`
+	Pending        *PendingPoint         `json:"pending_checkpoint,omitempty"`
+	Syncing        map[string][2]Node    `json:"syncing,omitempty"`
+	Resolutions    map[string]Resolution `json:"resolutions,omitempty"`
+	Recovered      string                `json:"recovered_files,omitempty"`
+	Retirement     *Retirement           `json:"retirement,omitempty"`
+	DiscardPreview string                `json:"discard_preview,omitempty"`
+	RetireCleanup  *retireCleanup        `json:"retire_cleanup,omitempty"`
 }
 type Project struct {
 	root, home, repo string
@@ -429,10 +431,15 @@ func (p *Project) identity(init bool) {
 	}
 }
 func (p *Project) config() Config {
-	c := Config{Include: []string{"."}, Exclude: []string{}, Shared: []string{}}
+	c := Config{Include: []string{"."}, Exclude: []string{}, Shared: []string{}, SensitivePatterns: []string{".env", ".env.*", ".ssh", ".aws", ".npmrc", "*.pem", "*.key", "*.p12", "id_rsa", "id_ed25519"}}
 	meta := must(toml.DecodeFile(filepath.Join(p.home, "config.toml"), &c))
 	if len(meta.Undecoded()) > 0 || len(c.Include) == 0 {
-		fail("配置支持 include、exclude、shared、readonly_externals，include 至少包含一个目录")
+		fail("配置支持 include、exclude、shared、readonly_externals、sensitive_patterns，include 至少包含一个目录")
+	}
+	for _, pattern := range c.SensitivePatterns {
+		if _, err := filepath.Match(pattern, ""); err != nil {
+			fail("无效的 sensitive_patterns 匹配规则", pattern)
+		}
 	}
 	for _, ss := range [][]string{c.Include, c.Exclude, c.Shared} {
 		for i, n := range ss {

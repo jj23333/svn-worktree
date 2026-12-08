@@ -27,17 +27,18 @@ type options struct {
 	json, dry, help                  bool
 }
 
-var params = map[string]int{"init": 0, "config": 0, "list": 0, "doctor": 0, "recover": 0, "history": 0, "add": 1, "path": 1, "status": 1, "diff": 1, "resume": 1, "archive": 1, "remove": 1, "retire": 1, "checkpoint": 1, "check": 1, "merge": 1, "rollback": 1, "resolve": 2, "propset": 4, "propdel": 3}
+var params = map[string]int{"init": 0, "config": 0, "list": 0, "doctor": 0, "recover": 0, "history": 0, "add": 1, "path": 1, "status": 1, "diff": 1, "resume": 1, "discard": 1, "archive": 1, "remove": 1, "retire": 1, "checkpoint": 1, "check": 1, "merge": 1, "rollback": 1, "resolve": 2, "propset": 4, "propdel": 3}
 
 const usage = `svn-wt [--project PATH] [--json] COMMAND
 
   init | config | list | history | doctor | recover
-  add TASK | path TASK | status TASK | diff TASK | resume TASK
+  add TASK [--dry-run] | path TASK | status TASK | diff TASK | resume TASK
   checkpoint TASK -m MESSAGE
   check TASK | merge TASK [--dry-run] | rollback ID [--dry-run]
   resolve TASK PATH --against OID
   shared sync [TASK] | shared watch [TASK]
   propset TASK PATH KEY VALUE | propdel TASK PATH KEY
+  discard TASK (--dry-run | --preview PREVIEW_ID)
   archive TASK | remove TASK
   retire TASK --by SUCCESSOR --checkpoint OID --merge-id ID
          (--dry-run | --preview PREVIEW_ID [--accept-review])
@@ -110,10 +111,14 @@ func parse(argv []string) options {
 		if (o.dry && (o.preview != "" || o.acceptReview)) || (!o.dry && o.preview == "") {
 			fail("请先用 --dry-run 预览，再用 --preview 执行")
 		}
+	} else if o.cmd == "discard" {
+		if o.dry == (o.preview != "") || o.by != "" || o.checkpoint != "" || o.mergeID != "" || o.acceptReview {
+			fail("用法: discard TASK --dry-run 或 discard TASK --preview PREVIEW_ID")
+		}
 	} else if o.by != "" || o.checkpoint != "" || o.mergeID != "" || o.preview != "" || o.acceptReview {
 		fail("接替退役选项仅用于 retire")
 	}
-	if (o.cmd == "checkpoint" && o.msg == "") || (o.cmd == "resolve" && o.against == "") || (o.dry && o.cmd != "merge" && o.cmd != "rollback" && o.cmd != "retire") {
+	if (o.cmd == "checkpoint" && o.msg == "") || (o.cmd == "resolve" && o.against == "") || (o.dry && o.cmd != "merge" && o.cmd != "rollback" && o.cmd != "retire" && o.cmd != "discard" && o.cmd != "add") {
 		fail("请检查命令选项")
 	}
 	return o
@@ -137,6 +142,9 @@ func (p *Project) doctor() M {
 	for _, t := range p.tasks() {
 		if unfinished(t) {
 			issues = append(issues, t.Name+" 有未完成的操作")
+			if t.DiscardPreview != "" && t.State == "removing" {
+				interrupted = append(interrupted, M{"kind": "discard", "task": t.Name, "preview_id": t.DiscardPreview})
+			}
 			if r := t.Retirement; r != nil && t.State == "removing" {
 				interrupted = append(interrupted, M{"kind": "retire", "task": t.Name, "successor": r.Successor, "merge_id": r.MergeID, "preview_id": r.PreviewID})
 			}
@@ -175,6 +183,8 @@ func (p *Project) recover() M {
 		case t.State == "removing":
 			if t.Retirement != nil {
 				p.recoverRetire(t)
+			} else if t.DiscardPreview != "" && t.RetireCleanup != nil {
+				p.finishRetire(t, false)
 			} else {
 				p.finishRemove(t)
 			}
@@ -241,7 +251,7 @@ func (p *Project) dispatch(o options) any {
 	}
 	switch o.cmd {
 	case "add":
-		return p.add(a[0])
+		return p.add(a[0], o.dry)
 	case "rollback":
 		return p.rollback(must(strconv.ParseInt(a[0], 10, 64)), o.dry)
 	case "shared":
@@ -287,6 +297,8 @@ func (p *Project) dispatch(o options) any {
 		t.State = "archived"
 		p.save(t)
 		return M{"name": t.Name, "state": t.State}
+	case "discard":
+		return p.discard(t, o)
 	case "remove":
 		return p.remove(t)
 	case "retire":
@@ -308,17 +320,54 @@ func (p *Project) watchTasks() []*Task {
 	}
 	return ts
 }
+
+// The foreground reservation asks an existing daemon to yield at its next
+// tick and prevents management commands from starting a replacement.
+func (p *Project) tryWatchLock(name string) *os.File {
+	f := must(os.OpenFile(filepath.Join(p.home, name), os.O_CREATE|os.O_RDWR, 0600))
+	err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	if err != nil {
+		f.Close()
+		if err == syscall.EWOULDBLOCK {
+			return nil
+		}
+		check(err)
+	}
+	return f
+}
+func (p *Project) foregroundWatcher() func() {
+	closeProject := p.open(false)
+	reservation := p.tryWatchLock("watch-foreground.lock")
+	closeProject()
+	if reservation == nil {
+		fail("已有前台 shared watch 正在运行")
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if owner := p.tryWatchLock("watch.lock"); owner != nil {
+			return func() { owner.Close(); reservation.Close() }
+		}
+		if time.Now().After(deadline) {
+			reservation.Close()
+			fail("等待后台 Watcher 交接超时，请检查现有 Watcher 版本后重试")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
 func (p *Project) ensureWatcher() {
 	if len(p.watchTasks()) == 0 {
 		return
 	}
-	f := must(os.OpenFile(filepath.Join(p.home, "watch.lock"), os.O_CREATE|os.O_RDWR, 0600))
-	defer f.Close()
-	e := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
-	if e == syscall.EWOULDBLOCK {
+	reservation := p.tryWatchLock("watch-foreground.lock")
+	if reservation == nil {
 		return
 	}
-	check(e)
+	defer reservation.Close()
+	f := p.tryWatchLock("watch.lock")
+	if f == nil {
+		return
+	}
+	defer f.Close()
 	cmd := exec.Command(must(os.Executable()), "--internal-watch", p.root)
 	cmd.ExtraFiles = []*os.File{f}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
@@ -337,6 +386,12 @@ func (p *Project) watch() {
 		f := catch(func() {
 			close := p.open(false)
 			defer close()
+			reservation := p.tryWatchLock("watch-foreground.lock")
+			if reservation == nil {
+				done = true
+				return
+			}
+			reservation.Close()
 			ts := p.watchTasks()
 			if len(ts) == 0 {
 				done = true
@@ -408,7 +463,7 @@ func printResult(o options, r any) {
 				}
 				return
 			}
-			if m["dry_run"] == true && o.cmd != "retire" {
+			if m["dry_run"] == true && (o.cmd == "merge" || o.cmd == "rollback") {
 				for _, op := range m["operations"].([]M) {
 					fmt.Println(op["operation"], strings.Join(op["paths"].([]string), "  "))
 				}
@@ -452,6 +507,10 @@ func runCLI() int {
 	}
 	p := project(discover(o.project))
 	watch := o.cmd == "shared" && o.names[0] == "watch"
+	if watch {
+		release := p.foregroundWatcher()
+		defer release()
+	}
 	for {
 		var result any
 		func() {
@@ -461,7 +520,7 @@ func runCLI() int {
 			result = p.dispatch(o)
 			switch o.cmd {
 			case "init", "add", "resume", "merge", "rollback", "recover", "shared":
-				if !p.incomplete() {
+				if !watch && !(o.cmd == "add" && o.dry) && !p.incomplete() {
 					p.ensureWatcher()
 				}
 			}

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/base64"
+	"fmt"
 	"maps"
 	"os"
 	"os/exec"
@@ -39,7 +40,7 @@ func managed(dirs []string, c Config) []string {
 	}
 	return ds
 }
-func (p *Project) add(name string) M {
+func (p *Project) add(name string, preview bool) M {
 	wd := p.taskdir(name)
 	for _, t := range p.tasks() {
 		if t.Name == name {
@@ -69,6 +70,14 @@ func (p *Project) add(name string) M {
 		}
 	}
 	bounds := boundaries(es)
+	report := p.importPreview(c, bounds, preview)
+	if preview {
+		return M{"dry_run": true, "files": keys(report.Sizes), "sizes": report.Sizes, "count": report.Count, "bytes": report.Bytes, "warnings": report.Warnings, "notice": importNotice}
+	}
+	fmt.Fprintf(os.Stderr, "预计导入 %d 个文件，共 %d 字节。%s\n", report.Count, report.Bytes, importNotice)
+	for _, path := range keys(report.Warnings) {
+		fmt.Fprintf(os.Stderr, "导入风险 %q (%s)\n", path, strings.Join(report.Warnings[path], ", "))
+	}
 	snap := p.scan(p.root, c, bounds, true)
 	pr := readProperties(p.root, "-R", "--", ".")
 	dirs := set(snap.Dirs)

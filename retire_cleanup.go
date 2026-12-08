@@ -282,7 +282,7 @@ func (p *Project) finishRetire(t *Task, applying bool) {
 				}
 				check(os.Remove(shelf))
 				check(os.Remove(metadata))
-				t.State, t.Retirement, t.RetireCleanup = c.PriorState, nil, nil
+				t.State, t.Retirement, t.RetireCleanup, t.DiscardPreview = c.PriorState, nil, nil, ""
 				p.save(t)
 			}
 			panic(*problem)
